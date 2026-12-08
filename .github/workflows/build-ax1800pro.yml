@@ -1,0 +1,150 @@
+name: Build AX1800 Pro (LiBwrt 25.12-nss)
+
+on:
+  workflow_dispatch:
+    inputs:
+      lan_ip:
+        description: '路由器默认管理 IP'
+        required: true
+        default: '192.168.10.1'
+        type: string
+      release_tag:
+        description: 'Release 标签名（留空则按编译时间自动生成）'
+        required: false
+        default: ''
+        type: string
+
+env:
+  TZ: Asia/Shanghai
+  # 锁定上游 Commit SHA，避免浮动分支供应链风险（升级时手动替换为已审查的新 SHA）
+  LIBWRT_REPO: https://github.com/LiBwrt/LibWrt.git
+  LIBWRT_BRANCH: 25.12-nss
+  LIBWRT_COMMIT: 4923bfe4d1a6f62966b476d1441fe1c781f6e26e
+  PASSWALL_PKG_REPO: https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git
+  PASSWALL_PKG_COMMIT: 009e8168cbbe1262f6cb65a385a28c9b1d82ae66
+  PASSWALL_LUCI_REPO: https://github.com/Openwrt-Passwall/openwrt-passwall.git
+  PASSWALL_LUCI_COMMIT: 74103b6b1f790a7afa64f8bf4bcd0a4030e4df0e
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Install OpenWrt build dependencies (Ubuntu 24.04 official apt)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gcc-multilib \
+            g++-multilib gettext genisoimage git gperf haveged help2man intltool \
+            libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool llvm lrzsz msmtp ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools \
+            subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Clone LiBwrt (pinned commit)
+        run: |
+          git clone --filter=blob:none --branch "$LIBWRT_BRANCH" "$LIBWRT_REPO" openwrt
+          cd openwrt
+          git checkout "$LIBWRT_COMMIT"
+          git log -1 --oneline
+
+      - name: Update and install official feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Fetch PassWall (pinned commits)
+        run: |
+          mkdir -p openwrt/package/custom
+          cd openwrt/package/custom
+
+          git clone --filter=blob:none "$PASSWALL_PKG_REPO" passwall-packages
+          git -C passwall-packages checkout "$PASSWALL_PKG_COMMIT"
+
+          git clone --filter=blob:none "$PASSWALL_LUCI_REPO" passwall-luci-repo
+          git -C passwall-luci-repo checkout "$PASSWALL_LUCI_COMMIT"
+          cp -r passwall-luci-repo/luci-app-passwall ./
+          rm -rf passwall-luci-repo
+
+      - name: Apply security init & device config
+        env:
+          WRT_IP: ${{ inputs.lan_ip }}
+        run: |
+          cd openwrt
+          cp "$GITHUB_WORKSPACE/configs/ax1800pro.config" .config
+          chmod +x "$GITHUB_WORKSPACE/scripts/init-security.sh"
+          "$GITHUB_WORKSPACE/scripts/init-security.sh"
+          make defconfig
+
+      - name: Fix Rust CI LLVM 404 (if rust feed exists)
+        run: |
+          RUST_MK="openwrt/feeds/packages/lang/rust/Makefile"
+          if [ -f "$RUST_MK" ]; then
+            sed -i 's/--set=llvm\.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/g' "$RUST_MK"
+          fi
+
+      - name: Restore dl cache
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: openwrt-dl-${{ hashFiles('configs/ax1800pro.config') }}
+          restore-keys: |
+            openwrt-dl-
+
+      - name: Download source packages
+        run: |
+          cd openwrt
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \; -exec rm -f {} \;
+
+      - name: Compile firmware
+        run: |
+          cd openwrt
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect artifacts & checksums
+        run: |
+          mkdir -p output
+          TARGET_DIR="openwrt/bin/targets/qualcommax/ipq60xx"
+          cp "$TARGET_DIR"/*jdcloud_re-ss-01* output/
+          cp "$TARGET_DIR"/*.manifest "$TARGET_DIR"/profiles.json "$TARGET_DIR"/config.buildinfo output/
+          cd output
+          sha256sum * > sha256sums.txt
+          ls -lh
+          cat sha256sums.txt
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="R$(date +'%Y.%m.%d-%H%M')"
+          fi
+          echo "RELEASE_TAG=$TAG" >> $GITHUB_ENV
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ax1800pro-libwrt-firmware
+          path: output/
+          retention-days: 14
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$RELEASE_TAG" output/* \
+            --title "AX1800 Pro LiBwrt ($RELEASE_TAG)" \
+            --notes "Built from LiBwrt@${LIBWRT_COMMIT}, PassWall@${PASSWALL_LUCI_COMMIT} | Default LAN IP: ${{ inputs.lan_ip }}"
